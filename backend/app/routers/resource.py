@@ -73,6 +73,17 @@ def export_entries(
     )
 
 
+@router.get("/defect/lookup", response_model=dict)
+def lookup_defect(registration_no: str = Query(...)) -> dict[str, Any]:
+    """按缺陷登记号查询：尚未真正办成的巡查不会出现在结果里。"""
+    service = require_service("defect")
+    entry = service.get_defect_by_registration(registration_no)
+    if entry is None:
+        raise HTTPException(status_code=404,
+                            detail=f"缺陷记录 {registration_no} 不存在或尚未完成关联")
+    return entry
+
+
 @router.get("/{module}/{entry_id}", response_model=dict)
 def get_entry(module: str, entry_id: int) -> dict[str, Any]:
     service = require_service(module)

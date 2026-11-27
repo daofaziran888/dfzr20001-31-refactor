@@ -101,10 +101,55 @@ def update_audit_review(
     review_conclusion: str = Query(...),
 ) -> dict[str, Any]:
     """回写内审巡查的复查结论并同步关联整改事项。"""
+    if store().find("audit", audit_entry_id) is None:
+        raise HTTPException(status_code=404,
+                            detail=f"巡查记录 {audit_entry_id} 不存在")
     entry, message = pipeline.update_audit_review(audit_entry_id, review_conclusion)
     if entry is None:
-        raise HTTPException(status_code=404, detail=message)
+        raise HTTPException(status_code=400, detail=message)
     return {"ok": True, "message": message, "entry": entry}
+
+
+@router.get("/audit/{audit_entry_id}/events")
+def audit_events(audit_entry_id: int) -> dict[str, Any]:
+    """读取巡查的事件办理：真实历史事件、成功事件回执、仍需复查的事项。"""
+    from app.services.audit_commit import (
+        audit_actually_committed, pending_review_items, commit_states_for,
+        state_receipt)
+    from app.store import store as _store
+
+    events = _store.get_events(module="audit", entry_id=audit_entry_id)
+    pending = pending_review_items(audit_entry_id)
+    receipts = [state_receipt(state) for state in commit_states_for(audit_entry_id)]
+    return {
+        "ok": True,
+        "audit_entry_id": audit_entry_id,
+        "committed": audit_actually_committed(audit_entry_id),
+        "events": events,
+        "success_events": [e for e in events if e["detail"].get("event_type") == "success"],
+        "failure_events": [e for e in events if e["detail"].get("event_type") == "failure"],
+        "receipts": receipts,
+        "pending_review": pending,
+    }
+
+
+@router.get("/audit/{audit_entry_id}/commit")
+def audit_commit(audit_entry_id: int, action: str = Query(default="签发巡查")) -> dict[str, Any]:
+    """读取某一动作的联动提交进度，便于失败后核对与重交。"""
+    from app.services.audit_commit import (
+        AuditEventCommit, pending_review_items, state_receipt)
+    commit = AuditEventCommit(audit_entry_id, action)
+    state = commit.state()
+    return {
+        "ok": state is not None,
+        "audit_entry_id": audit_entry_id,
+        "action": action,
+        "receipt": state_receipt(state),
+        "pending_review": [
+            item for item in pending_review_items(audit_entry_id)
+            if item["commit_action"] == action
+        ],
+    }
 
 
 @router.get("/events")
@@ -112,9 +157,29 @@ def list_events(
     module: str | None = Query(default=None),
     entry_id: int | None = Query(default=None),
 ) -> dict[str, Any]:
-    """获取事件日志。"""
+    """获取事件日志；巡查事件同时带上仍需复查的事项。"""
+    from app.services.audit_commit import (
+        audit_actually_committed, pending_review_items)
+
     events = store().get_events(module=module, entry_id=entry_id)
-    return {"ok": True, "events": events}
+    pending = (
+        pending_review_items(entry_id)
+        if module in (None, "audit") and entry_id is not None
+        else pending_review_items() if module == "audit"
+        else []
+    )
+    payload: dict[str, Any] = {
+        "ok": True,
+        "events": events,
+        "pending_review": pending,
+    }
+    if module == "audit" and entry_id is not None:
+        payload["committed"] = audit_actually_committed(entry_id)
+        payload["success_events"] = [
+            e for e in events if e["detail"].get("event_type") == "success"]
+        payload["failure_events"] = [
+            e for e in events if e["detail"].get("event_type") == "failure"]
+    return payload
 
 
 def store():

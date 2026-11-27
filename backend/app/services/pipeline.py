@@ -404,25 +404,88 @@ class Pipeline:
 
     def update_audit_review(self, audit_entry_id: int,
                             review_conclusion: str) -> tuple[dict[str, Any] | None, str]:
-        """回写内审巡查的复查结论，并同步更新关联的整改事项记录。"""
+        """回写内审巡查的复查结论，并同步更新关联的整改事项记录。
+
+        巡查字段与逐项整改写入走同一个共用事件提交：写到一半失败时，
+        已完成的整改进度保留，重交只补办尚未完成的整改事项。
+        """
+        from app.services.audit_commit import (
+            AuditEventCommit, CommitItem, REVIEW_ACTION, audit_actually_committed,
+            commit_succeeded as commit_already_succeeded)
+
         audit_entry = store.find("audit", audit_entry_id)
         if audit_entry is None:
             return None, f"巡查记录 {audit_entry_id} 不存在"
 
-        audit_entry["复查结论"] = review_conclusion
+        # 复查必须基于真正办成的签发：处理失败、只写了一半的巡查不能当依据。
+        if not audit_actually_committed(audit_entry_id):
+            return None, (f"巡查记录 {audit_entry_id} 的签发尚未真正办成，"
+                          f"不能用于复查，请先重交完成签发")
 
-        # 查找关联的整改事项（在 defect 表中）
-        rectified = []
-        all_defects = store.rows("defect")
-        for d in all_defects:
-            if d.get("发现节点", "") == f"巡查记录#{audit_entry_id}":
-                d["处置方式"] = f"已整改（巡查#{audit_entry_id}复查：{review_conclusion}）"
-                rectified.append(d["id"])
+        rectified = self._review_targets(audit_entry_id)
+        if commit_already_succeeded(audit_entry_id, REVIEW_ACTION):
+            return audit_entry, (f"巡查记录 {audit_entry_id} 复查结论已更新，"
+                                 f"关联整改 {len(rectified)} 项")
 
-        store.log_event("audit", audit_entry_id, "review",
-                        {"conclusion": review_conclusion, "rectified_defects": rectified})
+        items: list[CommitItem] = [
+            CommitItem(
+                key="review_conclusion",
+                description="回写巡查复查结论",
+                apply=lambda: self._write_review_conclusion(audit_entry, review_conclusion),
+                protected=[audit_entry],
+                fields=["复查结论"],
+                context={"audit_entry_id": audit_entry_id},
+            )
+        ]
+        for defect in rectified:
+            items.append(CommitItem(
+                key=f"rectify:{int(defect['id'])}",
+                description=f"缺陷记录 {int(defect['id'])} 写入整改结论",
+                apply=lambda d=defect: self._write_rectification(
+                    d, audit_entry_id, review_conclusion),
+                protected=[defect],
+                fields=["处置方式"],
+                context={"defect_id": int(defect["id"])},
+            ))
 
-        return audit_entry, f"巡查记录 {audit_entry_id} 复查结论已更新，关联整改 {len(rectified)} 项"
+        commit = AuditEventCommit(audit_entry_id, REVIEW_ACTION, REVIEW_ACTION)
+        ok, message, _state = commit.run(
+            items,
+            success_detail={"conclusion": review_conclusion,
+                            "rectified_defects": [int(d["id"]) for d in rectified]},
+        )
+        if not ok:
+            return None, message
+        return audit_entry, (f"巡查记录 {audit_entry_id} 复查结论已更新，"
+                             f"关联整改 {len(rectified)} 项")
+
+    def _review_targets(self, audit_entry_id: int) -> list[dict[str, Any]]:
+        """原复查范围：发现节点指向该巡查的缺陷记录。"""
+        return [
+            d for d in store.rows("defect")
+            if d.get("发现节点", "") == f"巡查记录#{audit_entry_id}"
+        ]
+
+    @staticmethod
+    def _write_review_conclusion(audit_entry: dict[str, Any],
+                                 conclusion: str) -> dict[str, Any]:
+        previous = audit_entry.get("复查结论")
+        audit_entry["复查结论"] = conclusion
+        return {"previous": previous, "conclusion": conclusion,
+                "changed": previous != conclusion}
+
+    @staticmethod
+    def _write_rectification(defect: dict[str, Any], audit_entry_id: int,
+                             conclusion: str) -> dict[str, Any]:
+        from app.services.audit_commit import CommitWriteError
+        if defect.get("frozen"):
+            raise CommitWriteError(
+                f"缺陷记录 {int(defect['id'])} 已被冻结（原因：{defect.get('freeze_reason')}），"
+                f"不能写入整改结论")
+        previous = defect.get("处置方式")
+        defect["处置方式"] = f"已整改（巡查#{audit_entry_id}复查：{conclusion}）"
+        return {"defect_id": int(defect["id"]), "previous": previous,
+                "处置方式": defect["处置方式"], "changed": previous != defect["处置方式"]}
 
     # ── 样品留样关联 ──
 

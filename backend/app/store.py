@@ -18,16 +18,34 @@ class Store:
         }
         # 批次号 -> 跨模块记录引用列表，每项 {"module": str, "entry_id": int}
         self._lineage: dict[str, list[dict[str, Any]]] = {}
-        # 事件日志：每项 {"ts": float, "module": str, "entry_id": int, "action": str, "detail": dict}
+        # 事件日志：每项 {"id": int, "ts": float, "module": str, "entry_id": int,
+        #               "action": str, "detail": dict}
         self._events: list[dict[str, Any]] = []
+        self._event_seq = 0
         # 幂等请求缓存：request_id -> 上次执行结果
         self._idempotency: dict[str, dict[str, Any]] = {}
         # 冻结标记：被不合格处置关联的记录 id -> True
         self._frozen: dict[tuple[str, int], str] = {}
+        # 联动事件提交状态：(module, entry_id, action) -> 各次提交的办理进度与回执
+        # 供签发/复查等跨记录写入在失败后按项续办，避免重复成功事件。
+        self._commit_states: dict[tuple[str, int, str], dict[str, Any]] = {}
         # 初始化建种子血缘索引
         self._build_lineage_from_seed()
 
     # ── 表操作 ──
+
+    def reset(self) -> None:
+        """把仓库恢复到种子状态（测试与本地重放用）。"""
+        self._tables = {
+            name: [dict(row) for row in rows] for name, rows in SEED_ROWS.items()
+        }
+        self._lineage = {}
+        self._events = []
+        self._event_seq = 0
+        self._idempotency = {}
+        self._frozen = {}
+        self._commit_states = {}
+        self._build_lineage_from_seed()
 
     def module_names(self) -> list[str]:
         return sorted(self._tables)
@@ -65,14 +83,19 @@ class Store:
 
     # ── 事件日志 ──
 
-    def log_event(self, module: str, entry_id: int, action: str, detail: dict[str, Any] | None = None) -> None:
-        self._events.append({
+    def log_event(self, module: str, entry_id: int, action: str, detail: dict[str, Any] | None = None) -> dict[str, Any]:
+        """追加一条事件；每条事件都有稳定编号，便于外部回执追溯。"""
+        self._event_seq += 1
+        event = {
+            "id": self._event_seq,
             "ts": time.time(),
             "module": module,
             "entry_id": entry_id,
             "action": action,
             "detail": detail or {},
-        })
+        }
+        self._events.append(event)
+        return event
 
     def get_events(self, module: str | None = None, entry_id: int | None = None) -> list[dict[str, Any]]:
         result = self._events
@@ -81,6 +104,44 @@ class Store:
         if entry_id is not None:
             result = [e for e in result if e["entry_id"] == entry_id]
         return result
+
+    def get_event(self, event_id: int) -> dict[str, Any] | None:
+        for event in self._events:
+            if int(event.get("id", 0)) == event_id:
+                return event
+        return None
+
+    # ── 联动事件提交状态 ──
+
+    def get_commit_state(self, module: str, entry_id: int, action: str) -> dict[str, Any] | None:
+        """读取某条记录在某个动作上的联动提交进度（没有则返回 None）。"""
+        return self._commit_states.get((module, entry_id, action))
+
+    def get_commit_states(self, module: str | None = None,
+                          entry_id: int | None = None) -> list[dict[str, Any]]:
+        """读取联动提交进度列表，可按模块/记录过滤。"""
+        result = list(self._commit_states.values())
+        if module:
+            result = [state for state in result if state.get("module") == module]
+        if entry_id is not None:
+            result = [state for state in result if state.get("entry_id") == entry_id]
+        return result
+
+    def commit_identities(self, module: str | None = None,
+                          entry_id: int | None = None) -> list[tuple[str, int, str]]:
+        keys = list(self._commit_states.keys())
+        if module:
+            keys = [key for key in keys if key[0] == module]
+        if entry_id is not None:
+            keys = [key for key in keys if key[1] == entry_id]
+        return keys
+
+    def save_commit_state(self, module: str, entry_id: int, action: str,
+                          state: dict[str, Any]) -> None:
+        self._commit_states[(module, entry_id, action)] = state
+
+    def clear_commit_state(self, module: str, entry_id: int, action: str) -> None:
+        self._commit_states.pop((module, entry_id, action), None)
 
     # ── 批次血缘 ──
 
